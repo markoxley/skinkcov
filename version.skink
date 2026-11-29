@@ -1,0 +1,12 @@
+// Copyright 2026 Mark Oxley. All rights reserved.
+//
+// Project: skinkcov — Coverage report tool for skink -cov binaries
+//
+// File:    version.skink
+// Purpose: Version identifier for the skinkcov CLI.
+// Author:  Mark Oxley
+// Created: 2026
+
+module version
+
+pub const Version = "0.2.122"

@@ -43,6 +43,7 @@ import "std/io"
 import "std/str"
 import "std/strconv"
 import "std/sort"
+import "version"
 
 // fileAgg accumulates per-file coverage counters: the maximum hit count
 // seen per source line (several statements may share a line) and total
@@ -79,11 +80,15 @@ fn main() -> int {
             i = i + 1
             continue
         }
+        if a == "-V" || a == "-version" || a == "--version" {
+            io.PrintLine(str.Concat("skinkcov ", version.Version))
+            return 0
+        }
         covFile = a
         i = i + 1
     }
     if str.Len(covFile) == 0 {
-        io.PrintLine("usage: skinkcov <prog.skinkcov> [-lcov out.info] [-v]")
+        io.PrintLine("usage: skinkcov <prog.skinkcov> [-lcov out.info] [-v | -V]")
         return 1
     }
 
