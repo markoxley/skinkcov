@@ -6,10 +6,14 @@
 //
 // File:    tools/skinkcov/skinkcov.skink
 // Purpose: Coverage report tool for binaries built with `skink -cov`.
-//          Parses a .skinkcov file (covmap + hit counts written by
-//          cov_rt.c at program exit) and prints per-file line coverage,
-//          an optional per-function breakdown, and an LCOV report
-//          suitable for genhtml / editor coverage gutters.
+//          Parses one or more .skinkcov files (covmap + hit counts
+//          written by cov_rt.c at program exit), merges them, and
+//          prints per-file line coverage, an optional per-function
+//          breakdown, and an LCOV report suitable for genhtml /
+//          editor coverage gutters. With -min PCT it also acts as a
+//          coverage ratchet: it exits non-zero when total coverage
+//          falls below the threshold, which is how run_tests.sh
+//          enforces coverage-baseline.txt.
 //
 //          .skinkcov file format (written by std/runtime/cov_rt.c):
 //            SKINKCOV1
@@ -18,22 +22,16 @@
 //            <count lines, one per probe id>
 //
 //          Usage:
-//            skinkcov <prog.skinkcov> [-lcov out.info] [-v]
+//            skinkcov <input...> [-lcov out.info] [-min PCT] [-v]
+//          Inputs are .skinkcov files or directories (scanned for
+//          *.skinkcov files, merged into one report).
 //
 // Author:  Mark Oxley
 // Created: 2026
 //
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
+// SPDX-License-Identifier: MIT
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// See the LICENSE file in the repository root for the full license text.
 
 module main
 
@@ -46,8 +44,9 @@ import "std/sort"
 import "version"
 
 // fileAgg accumulates per-file coverage counters: the maximum hit count
-// seen per source line (several statements may share a line) and total
-// hits per function name (for the -v breakdown).
+// seen per source line (several statements may share a line, and several
+// input files may cover the same line) and total hits per function name
+// (for the -v breakdown).
 struct fileAgg {
     lines:  map[int]int      // line number -> max hit count
     fnHits: map[string]int   // function name -> summed hits
@@ -64,14 +63,25 @@ fn pctStr(nh: int, nl: int) -> string {
 
 fn main() -> int {
     args := os.Args()
-    covFile := ""
+    var inputs []string
     lcovOut := ""
     verbose := false
+    minPct := -1
     i := 1
     for i < len(args) {
         a := args[i]
         if a == "-lcov" && i + 1 < len(args) {
             lcovOut = args[i + 1]
+            i = i + 2
+            continue
+        }
+        if a == "-min" && i + 1 < len(args) {
+            mv, ok := strconv.ParseInt(args[i + 1])
+            if !ok || mv < 0 || mv > 100 {
+                io.PrintLine("invalid -min PCT value (expected 0-100)")
+                return 1
+            }
+            minPct = mv
             i = i + 2
             continue
         }
@@ -84,71 +94,110 @@ fn main() -> int {
             io.PrintLine(str.Concat("skinkcov ", version.Version))
             return 0
         }
-        covFile = a
+        inputs = append(inputs, a)
         i = i + 1
     }
-    if str.Len(covFile) == 0 {
-        io.PrintLine("usage: skinkcov <prog.skinkcov> [-lcov out.info] [-v | -V]")
+    if len(inputs) == 0 {
+        io.PrintLine("usage: skinkcov <input...> [-lcov out.info] [-min PCT] [-v | -V]")
+        io.PrintLine("inputs are .skinkcov files or directories (scanned for *.skinkcov files, merged)")
         return 1
     }
 
-    data, rerr := fs.ReadAll(covFile)
-    if str.Len(rerr.message) > 0 {
-        io.PrintLine(str.Concat("cannot read ", covFile))
-        return 1
-    }
-
-    lines := str.Split(data, "\n")
-    if len(lines) == 0 || !str.Equal(lines[0], "SKINKCOV1") {
-        io.PrintLine("not a skinkcov file (missing SKINKCOV1 header)")
-        return 1
-    }
-
-    // Parse map lines until the COUNTS marker; each entry i pairs with
-    // count line i after the marker.
-    var eFile []string
-    var eLine []int
-    var eFn []string
-    idx := 1
-    for idx < len(lines) && !str.Equal(lines[idx], "COUNTS") {
-        l := lines[idx]
-        idx = idx + 1
-        if str.Len(l) == 0 {
-            continue
+    // Expand directories (scanned for *.skinkcov files) into the file
+    // list; plain file inputs pass through unchanged. Directory entries
+    // are sorted so merging order (and any error) is deterministic.
+    var covFiles []string
+    for ii := 0; ii < len(inputs); ii = ii + 1 {
+        input := inputs[ii]
+        if fs.IsDir(input) {
+            entries, derr := fs.ReadDir(input)
+            if str.Len(derr.message) > 0 {
+                io.PrintLine(str.Concat("cannot read directory ", input))
+                return 1
+            }
+            var names []string
+            for ei := 0; ei < len(entries); ei = ei + 1 {
+                if !entries[ei].IsDir && str.EndsWith(entries[ei].Name, ".skinkcov") {
+                    names = append(names, entries[ei].Name)
+                }
+            }
+            sort.SortStrings(names)
+            for ni := 0; ni < len(names); ni = ni + 1 {
+                covFiles = append(covFiles,
+                    str.Concat(input, str.Concat("/", names[ni])))
+            }
+        } else {
+            covFiles = append(covFiles, input)
         }
-        parts := str.Split(l, "\t")
-        if len(parts) < 4 {
-            continue
-        }
-        eFile = append(eFile, parts[0])
-        lv, _ := strconv.ParseInt(parts[1])
-        eLine = append(eLine, lv)
-        eFn = append(eFn, parts[3])
     }
-    idx = idx + 1  // skip COUNTS
+    if len(covFiles) == 0 {
+        io.PrintLine("no .skinkcov files found in the given inputs")
+        return 1
+    }
 
+    // Merge every input into one aggregate: a line counts as hit when
+    // any input hit it (maximum count wins), function hits sum.
     files := make(map[string]fileAgg)
-    e := 0
-    for e < len(eFile) && idx < len(lines) {
-        cnt := 0
-        cv, ok := strconv.ParseInt(lines[idx])
-        if ok {
-            cnt = cv
+    for fi := 0; fi < len(covFiles); fi = fi + 1 {
+        covFile := covFiles[fi]
+        data, rerr := fs.ReadAll(covFile)
+        if str.Len(rerr.message) > 0 {
+            io.PrintLine(str.Concat("cannot read ", covFile))
+            return 1
         }
-        idx = idx + 1
-        file := eFile[e]
-        a, exists := files[file]
-        if !exists {
-            a = fileAgg{lines: make(map[int]int), fnHits: make(map[string]int)}
+
+        lines := str.Split(data, "\n")
+        if len(lines) == 0 || !str.Equal(lines[0], "SKINKCOV1") {
+            io.PrintLine(str.Concat(
+                "not a skinkcov file (missing SKINKCOV1 header): ", covFile))
+            return 1
         }
-        ln := eLine[e]
-        _, has := a.lines[ln]
-        if !has || cnt > a.lines[ln] {
-            a.lines[ln] = cnt
+
+        // Parse map lines until the COUNTS marker; each entry i pairs
+        // with count line i after the marker.
+        var eFile []string
+        var eLine []int
+        var eFn []string
+        idx := 1
+        for idx < len(lines) && !str.Equal(lines[idx], "COUNTS") {
+            l := lines[idx]
+            idx = idx + 1
+            if str.Len(l) == 0 {
+                continue
+            }
+            parts := str.Split(l, "\t")
+            if len(parts) < 4 {
+                continue
+            }
+            eFile = append(eFile, parts[0])
+            lv, _ := strconv.ParseInt(parts[1])
+            eLine = append(eLine, lv)
+            eFn = append(eFn, parts[3])
         }
-        a.fnHits[eFn[e]] = a.fnHits[eFn[e]] + cnt
-        files[file] = a
-        e = e + 1
+        idx = idx + 1  // skip COUNTS
+
+        e := 0
+        for e < len(eFile) && idx < len(lines) {
+            cnt := 0
+            cv, ok := strconv.ParseInt(lines[idx])
+            if ok {
+                cnt = cv
+            }
+            idx = idx + 1
+            file := eFile[e]
+            a, exists := files[file]
+            if !exists {
+                a = fileAgg{lines: make(map[int]int), fnHits: make(map[string]int)}
+            }
+            ln := eLine[e]
+            _, has := a.lines[ln]
+            if !has || cnt > a.lines[ln] {
+                a.lines[ln] = cnt
+            }
+            a.fnHits[eFn[e]] = a.fnHits[eFn[e]] + cnt
+            files[file] = a
+            e = e + 1
+        }
     }
 
     // Report per file (sorted), then TOTAL.
@@ -223,6 +272,23 @@ fn main() -> int {
             return 1
         }
         io.PrintLine(str.Concat("lcov written to ", lcovOut))
+    }
+
+    // Coverage ratchet: -min PCT fails the run when total coverage has
+    // dropped below the threshold (run_tests.sh passes the value from
+    // coverage-baseline.txt, currently 75).
+    if minPct >= 0 {
+        totalPct := 0
+        if totLines > 0 {
+            totalPct = totHit * 100 / totLines
+        }
+        if totalPct < minPct {
+            io.PrintLine(str.Concat("coverage ",
+                str.Concat(strconv.Itoa(totalPct),
+                    str.Concat("% is below the -min threshold of ",
+                        str.Concat(strconv.Itoa(minPct), "%")))))
+            return 1
+        }
     }
     return 0
 }
